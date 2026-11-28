@@ -12,15 +12,31 @@ S3-kompatibel lagring, Gelato v4) - men:
     (SAMME bucket som Måneplakat, egen prefix) - se
     last_opp_kildefiler.py for opplasting dit
 
+GJETTER ALDRI (endret 28. nov 2026 etter Lillesand/Trysil-hendelsene):
+  En linje som tilhører koteplakat-serien, men mangler Kartstil eller
+  Bakgrunnsfarge, eller der kilde-PDF-en ikke finnes, sendes IKKE til
+  Gelato. Hele ordren HOLDES TILBAKE, logges med prefikset
+  "TRYKKFIL-MANGLER", merkes med Shopify-taggen `trykkfil-mangler`
+  (krever SHOPIFY_ADMIN_TOKEN) og varsles på Slack (krever
+  VARSEL_SLACK_WEBHOOK_URL). Følg opp manuelt.
+
 Kjør: uvicorn koteplakat_app:app  (Render/Railway/Fly/VPS - alltid på)
-Alle hemmeligheter settes som miljøvariabler (se README - samme mønster
-som Måneplakat, pluss GELATO_PRODUCT_UID_50X70 for koteplakat sitt
-spesifikke Gelato-produkt).
+Alle hemmeligheter settes som miljøvariabler.
+
+Miljøvariabler (nye er valgfrie, tjenesten virker uten dem, men da uten
+tagging/varsling og med svakere gjenkjenning av koteplakat-linjer):
+  SHOPIFY_WEBHOOK_SECRET, GELATO_API_KEY, GELATO_SHIPMENT_METHOD,
+  GELATO_PRODUCT_UID_50X70, DRY_RUN, S3_BUCKET, S3_REGION, S3_ENDPOINT,
+  PUBLIC_BASE_URL, KILDER_PREFIX, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+  NYE: SHOPIFY_SHOP (f.eks. xxx.myshopify.com), SHOPIFY_ADMIN_TOKEN
+       (scopes read_products, write_orders), SHOPIFY_API_VERSION,
+       VARSEL_SLACK_WEBHOOK_URL, KOTEPLAKAT_TEMPLATE_SUFFIX,
+       KOTEPLAKAT_PRODUKTTYPE
 
 VIKTIG: Skru AV Gelatos innebygde Shopify-kobling for disse produktene,
 ellers opprettes ordrene to ganger.
 """
-import base64, hashlib, hmac, json, logging, os, threading
+import base64, hashlib, hmac, json, logging, os, threading, time, unicodedata
 
 import boto3
 import requests
@@ -54,6 +70,24 @@ S3_ENDPOINT = os.environ.get("S3_ENDPOINT") or None
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 KILDER_PREFIX = os.environ.get("KILDER_PREFIX", "kilder")   # der transparente master-PDF-er ligger
 
+# Shopify Admin API (valgfritt): sikker gjenkjenning av koteplakat-produkter + tagging av ordre
+SHOPIFY_SHOP        = os.environ.get("SHOPIFY_SHOP", "").strip().removeprefix("https://").rstrip("/")
+SHOPIFY_ADMIN_TOKEN = os.environ.get("SHOPIFY_ADMIN_TOKEN", "")
+SHOPIFY_API_VERSION = os.environ.get("SHOPIFY_API_VERSION", "2025-10")
+TEMPLATE_SUFFIX     = os.environ.get("KOTEPLAKAT_TEMPLATE_SUFFIX", "koteplakater")
+PRODUKTTYPE         = os.environ.get("KOTEPLAKAT_PRODUKTTYPE", "Koteplakater")
+SLACK_URL           = os.environ.get("VARSEL_SLACK_WEBHOOK_URL", "")
+
+MANGLER_TAG = "trykkfil-mangler"
+
+# Motivnavn som deler filnavn på R2 (to kommuner, ett kart) - må ALDRI trykkes
+# automatisk før filnavnene har fått kommunenummer.
+KOLLIDERENDE_MOTIV = {"Herøy", "Våler"}
+
+# En "pågår"-markør eldre enn dette regnes som etterlatt av en krasjet/
+# restartet instans, og en ny levering får ta over.
+PAAGAR_UTLOP_S = 15 * 60
+
 app = FastAPI()
 
 
@@ -65,18 +99,23 @@ def verify_hmac(raw: bytes, header: str) -> bool:
 
 
 def props_to_dict(line_item) -> dict:
-    return {p.get("name", "").strip().lower(): (p.get("value") or "").strip()
+    """Egenskapsnavn i små bokstaver, uten ledende '_' (Shopify sin konvensjon
+    for skjulte egenskaper), slik at både 'Kartstil' og '_Kartstil' treffer."""
+    return {(p.get("name") or "").strip().lstrip("_").lower(): str(p.get("value") or "").strip()
             for p in (line_item.get("properties") or [])}
 
 
-def normaliser_kartstil(kartstil: str) -> str:
+def normaliser_kartstil(kartstil: str):
     """Shopify sender 'Mørkt'/'Lyst' (med ø, fra koteplakat-fargevelger.liquid),
-    men selve filnavnene på R2/disk bruker 'Morkt' UTEN ø (ASCII) - samme
-    konvensjon som hele Python-pipelinen ellers (Moerke.py,
-    splitt_transparent_master.py, osv). Normaliser her, IKKE i liquid-en -
-    kunden skal fortsatt se 'Mørkt' korrekt stavet i grensesnittet."""
-    k = kartstil.strip().lower()
-    return "Lyst" if k.startswith("lys") else "Morkt"
+    men selve filnavnene på R2/disk bruker 'Morkt' UTEN ø (ASCII).
+    Returnerer 'Lyst', 'Morkt' eller None. INGEN standardverdi: en ukjent
+    eller manglende kartstil er en feil, ikke 'Mørkt'."""
+    k = unicodedata.normalize("NFC", kartstil or "").strip().lower()
+    if k == "lyst":
+        return "Lyst"
+    if k in ("mørkt", "morkt", "moerkt"):
+        return "Morkt"
+    return None
 
 
 def gyldig_hex(s: str) -> bool:
@@ -94,15 +133,35 @@ def _s3_klient():
     return boto3.client("s3", region_name=S3_REGION, endpoint_url=S3_ENDPOINT)
 
 
-def hent_transparent_pdf(motiv: str, kartstil: str) -> bytes:
-    """Henter riktig kilde-PDF fra R2 (kilder/{Motiv}_{Kartstil}_transparent.pdf).
-    Kaster FileNotFoundError-lignende boto3-feil hvis motivet ikke finnes -
-    fanges opp av kalleren, som hopper over linjen i stedet for å krasje
-    hele ordre-behandlingen."""
-    key = f"{KILDER_PREFIX}/{motiv}_{kartstil}_transparent.pdf"
+def _kilde_key(motiv: str, kartstil: str) -> str:
+    return f"{KILDER_PREFIX}/{motiv}_{kartstil}_transparent.pdf"
+
+
+def motiv_kandidater(tittel: str) -> list:
+    """Filnavn-varianter for et motiv: NFC, som det står, og med understrek
+    for mellomrom (Midtre Gauldal -> Midtre_Gauldal)."""
+    t = unicodedata.normalize("NFC", (tittel or "").strip())
+    ut = [t]
+    if " " in t:
+        ut.append(t.replace(" ", "_"))
+    return [k for k in ut if k]
+
+
+def finn_kilde_key(tittel: str, kartstil: str):
+    """Returnerer R2-nøkkelen til kilde-PDF-en, eller None hvis den ikke finnes."""
     s3 = _s3_klient()
-    resp = s3.get_object(Bucket=S3_BUCKET, Key=key)
-    return resp["Body"].read()
+    for motiv in motiv_kandidater(tittel):
+        key = _kilde_key(motiv, kartstil)
+        try:
+            s3.head_object(Bucket=S3_BUCKET, Key=key)
+            return key
+        except Exception:
+            continue
+    return None
+
+
+def hent_pdf(key: str) -> bytes:
+    return _s3_klient().get_object(Bucket=S3_BUCKET, Key=key)["Body"].read()
 
 
 def upload_pdf(data: bytes, key: str) -> str:
@@ -114,9 +173,80 @@ def upload_pdf(data: bytes, key: str) -> str:
     return f"{PUBLIC_BASE}/{key}"
 
 
+# --------------------------------------------------------------------------
+# Shopify Admin API (valgfritt)
+# --------------------------------------------------------------------------
+_produkt_cache: dict = {}
+
+
+def _admin_tilgjengelig() -> bool:
+    return bool(SHOPIFY_SHOP and SHOPIFY_ADMIN_TOKEN)
+
+
+def hent_produktinfo(product_id):
+    """{'template_suffix': .., 'product_type': ..} eller None (ingen tilgang/feil)."""
+    if not product_id or not _admin_tilgjengelig():
+        return None
+    if product_id in _produkt_cache:
+        return _produkt_cache[product_id]
+    try:
+        r = requests.get(
+            f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/products/{product_id}.json",
+            params={"fields": "id,template_suffix,product_type"},
+            headers={"X-Shopify-Access-Token": SHOPIFY_ADMIN_TOKEN}, timeout=15)
+        if r.status_code != 200:
+            log.warning("Shopify produktoppslag %s ga %s", product_id, r.status_code)
+            return None
+        info = r.json().get("product") or {}
+        _produkt_cache[product_id] = info
+        return info
+    except Exception as e:
+        log.warning("Shopify produktoppslag %s feilet: %s", product_id, e)
+        return None
+
+
+def tag_ordre(order_id, tag: str = MANGLER_TAG) -> bool:
+    if not _admin_tilgjengelig():
+        log.warning("Ordre %s: kan ikke tagge '%s' (SHOPIFY_SHOP/SHOPIFY_ADMIN_TOKEN mangler)", order_id, tag)
+        return False
+    q = ("mutation tagsAdd($id: ID!, $tags: [String!]!) "
+         "{ tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }")
+    try:
+        r = requests.post(
+            f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/graphql.json",
+            headers={"X-Shopify-Access-Token": SHOPIFY_ADMIN_TOKEN, "Content-Type": "application/json"},
+            json={"query": q, "variables": {"id": f"gid://shopify/Order/{order_id}", "tags": [tag]}},
+            timeout=15)
+        feil = (r.json().get("data") or {}).get("tagsAdd", {}).get("userErrors") if r.ok else r.text
+        if not r.ok or feil:
+            log.error("Ordre %s: tagging feilet: %s", order_id, feil)
+            return False
+        return True
+    except Exception as e:
+        log.error("Ordre %s: tagging feilet: %s", order_id, e)
+        return False
+
+
+def varsle(tekst: str):
+    """Slack-varsel. Logger alltid, også når Slack ikke er satt opp."""
+    log.error("VARSEL: %s", tekst)
+    if not SLACK_URL:
+        return
+    try:
+        requests.post(SLACK_URL, json={"text": tekst}, timeout=10)
+    except Exception as e:
+        log.error("Slack-varsel feilet: %s", e)
+
+
+# --------------------------------------------------------------------------
+# Idempotens: markør i R2 med status
+#   pagar  - en instans behandler ordren nå (utløper etter PAAGAR_UTLOP_S)
+#   sendt  - Gelato har godtatt ordren
+#   holdt  - ordren er holdt tilbake og varslet; følges opp manuelt
+# Ingen markør = ikke behandlet (eller frigitt etter feil, så 'Resend webhook' virker).
+# --------------------------------------------------------------------------
 # Serialiserer sjekk+merk innen samme instans. Viktig når Render våkner fra dvale:
-# da leveres originalen og Shopifys retry(er) nesten samtidig, og uten lås kan
-# begge passere allerede_behandlet() før noen har rukket å skrive markøren.
+# da leveres originalen og Shopifys retry(er) nesten samtidig.
 _KLAIM_LAAS = threading.Lock()
 
 
@@ -124,62 +254,116 @@ def _behandlet_key(order_id) -> str:
     return f"{KILDER_PREFIX}/_behandlede_ordre/{order_id}.json"
 
 
-def allerede_behandlet(order_id) -> bool:
-    """Sjekker om denne Shopify-ordren allerede er sendt til Gelato tidligere.
-
-    NØDVENDIG fordi Shopify garantert kan levere samme webhook flere ganger
-    (retries ved treg respons/cold start, eller flere webhook-abonnement på
-    samme topic/URL uten at man vet det) - uten en slik sperre opprettes én
-    Gelato-ordre PER levering, ikke én per faktisk Shopify-ordre. Lagres i
-    S3/R2 (IKKE i minne) nettopp fordi denne tjenesten typisk kjører på en
-    "sovende" instans (Render free/hobby) som kan starte helt på nytt mellom
-    to leveringer av samme webhook - en in-memory sperre ville da ikke
-    hjulpet i det hele tatt."""
-    s3 = _s3_klient()
+def les_markor(order_id):
     try:
-        s3.head_object(Bucket=S3_BUCKET, Key=_behandlet_key(order_id))
-        return True
+        body = _s3_klient().get_object(Bucket=S3_BUCKET, Key=_behandlet_key(order_id))["Body"].read()
     except Exception:
-        return False
+        return None
+    try:
+        d = json.loads(body or b"{}")
+    except ValueError:
+        d = {}
+    # Gamle markører fra før 28. nov er tomme '{}' og betyr "sendt".
+    d.setdefault("status", "sendt")
+    return d
+
+
+def skriv_markor(order_id, status: str, **ekstra):
+    d = {"status": status, "tid": time.time(), **ekstra}
+    _s3_klient().put_object(Bucket=S3_BUCKET, Key=_behandlet_key(order_id),
+                            Body=json.dumps(d, ensure_ascii=False).encode(),
+                            ContentType="application/json")
 
 
 def fjern_markor(order_id):
-    """Fjerner 'behandlet'-markøren igjen (brukes når Gelato-kallet feilet,
-    slik at ordren kan sendes på nytt via 'Resend webhook' i Shopify)."""
     try:
         _s3_klient().delete_object(Bucket=S3_BUCKET, Key=_behandlet_key(order_id))
     except Exception as e:
         log.error("Klarte ikke fjerne markør for ordre %s: %s", order_id, e)
 
 
-def merk_behandlet(order_id):
-    s3 = _s3_klient()
-    s3.put_object(Bucket=S3_BUCKET, Key=_behandlet_key(order_id),
-                  Body=b"{}", ContentType="application/json")
+def _skal_hoppe_over(markor) -> bool:
+    if not markor:
+        return False
+    if markor["status"] in ("sendt", "holdt"):
+        return True
+    if markor["status"] == "pagar":
+        return time.time() - float(markor.get("tid") or 0) < PAAGAR_UTLOP_S
+    return False
 
 
-def build_gelato_items(order) -> list:
-    items = []
+# --------------------------------------------------------------------------
+# Linjeanalyse
+# --------------------------------------------------------------------------
+def er_koteplakat_linje(li, pr: dict):
+    """(True/False, begrunnelse). Gjenkjenning i prioritert rekkefølge:
+    1. linjen har en av koteplakat-egenskapene
+    2. Shopify-produktet har templateSuffix/produkttype for koteplakater (krever Admin-token)
+    3. uten Admin-token: produkt uten varianter, og det finnes en kilde-PDF for tittelen på R2
+    """
+    if "kartstil" in pr or "bakgrunnsfarge (hex)" in pr or "bakgrunnsfarge" in pr:
+        return True, "har koteplakat-egenskap"
+    info = hent_produktinfo(li.get("product_id"))
+    if info is not None:
+        if (info.get("template_suffix") or "") == TEMPLATE_SUFFIX or (info.get("product_type") or "") == PRODUKTTYPE:
+            return True, f"produkt {li.get('product_id')} er koteplakat (template/type)"
+        return False, "produktet er ikke en koteplakat"
+    uten_variant = (li.get("variant_title") or "Default Title") == "Default Title"
+    if uten_variant and finn_kilde_key(li.get("title") or "", "Morkt"):
+        return True, "ingen variant + kilde-PDF finnes (heuristikk, Admin-token mangler)"
+    return False, "ingen koteplakat-egenskaper, ikke gjenkjent som koteplakat"
+
+
+def analyser_linjer(order) -> tuple:
+    """Returnerer (klare_linjer, problemer). klare_linjer: liste av dict med
+    li, motiv, kartstil, hex, kilde_key. problemer: liste av tekst."""
+    klare, problemer = [], []
     for li in order.get("line_items", []):
         pr = props_to_dict(li)
-        hex_farge = pr.get("bakgrunnsfarge (hex)") or pr.get("bakgrunnsfarge") or ""
-        kartstil = normaliser_kartstil(pr.get("kartstil") or "Mørkt")
-        motiv = li.get("title") or li.get("name") or ""
+        tittel = li.get("title") or li.get("name") or ""
+        # Logg ALLTID mottatte egenskaper per linje (ingen adresse/hemmeligheter her).
+        log.info("Ordre %s linje %s: tittel=%r variant=%r product_id=%s egenskaper=%s",
+                 order.get("id"), li.get("id"), tittel, li.get("variant_title"),
+                 li.get("product_id"), json.dumps(pr, ensure_ascii=False))
 
-        if not gyldig_hex(hex_farge):
-            continue  # ikke en koteplakat-linje (eller mangler egenskapen) -> hopp over
-
-        try:
-            transparent_bytes = hent_transparent_pdf(motiv, kartstil)
-        except Exception as e:
-            log.error("Fant ikke kilde-PDF for '%s' (%s): %s - hopper over linjen", motiv, kartstil, e)
+        er_kote, grunn = er_koteplakat_linje(li, pr)
+        if not er_kote:
+            log.info("Ordre %s linje %s: ikke koteplakat (%s)", order.get("id"), li.get("id"), grunn)
             continue
 
-        ferdig_pdf = koteplakat_render.komponer_bakgrunnsfarge_bytes(transparent_bytes, hex_farge)
+        hex_farge = pr.get("bakgrunnsfarge (hex)") or pr.get("bakgrunnsfarge") or ""
+        kartstil_raa = pr.get("kartstil", "")
+        kartstil = normaliser_kartstil(kartstil_raa)
+        feil = []
+        if not gyldig_hex(hex_farge):
+            feil.append(f"Bakgrunnsfarge mangler/ugyldig ({hex_farge!r})")
+        if kartstil is None:
+            feil.append(f"Kartstil mangler/ukjent ({kartstil_raa!r})")
+        if unicodedata.normalize("NFC", tittel.strip()) in KOLLIDERENDE_MOTIV:
+            feil.append(f"motivet '{tittel}' har navnekollisjon på R2 (to kommuner, ett filnavn)")
+        kilde_key = None
+        if kartstil and not feil:
+            kilde_key = finn_kilde_key(tittel, kartstil)
+            if not kilde_key:
+                feil.append(f"fant ikke kilde-PDF for '{tittel}' ({kartstil})")
+
+        if feil:
+            problemer.append(f"linje {li.get('id')} '{tittel}': " + "; ".join(feil)
+                             + f" [gjenkjent: {grunn}]")
+            continue
+        klare.append({"li": li, "motiv": tittel, "kartstil": kartstil,
+                      "hex": "#" + hex_farge.lstrip("#").upper(), "kilde_key": kilde_key})
+    return klare, problemer
+
+
+def build_gelato_items(order, klare) -> list:
+    items = []
+    for k in klare:
+        li = k["li"]
+        ferdig_pdf = koteplakat_render.komponer_bakgrunnsfarge_bytes(hent_pdf(k["kilde_key"]), k["hex"])
         key = f"koteplakater/{order['id']}/{li['id']}.pdf"
         url = upload_pdf(ferdig_pdf, key)
-        log.info("Komponerte %s (%s, %s) -> %s", motiv, kartstil, hex_farge, url)
-
+        log.info("Komponerte %s (%s, %s) fra %s -> %s", k["motiv"], k["kartstil"], k["hex"], k["kilde_key"], url)
         items.append({
             "itemReferenceId": str(li["id"]),
             "productUid": GELATO_PRODUCT_UID_50X70,
@@ -206,54 +390,85 @@ def gelato_address(order) -> dict:
     }
 
 
+def _ordrenavn(order) -> str:
+    return f"{order.get('name') or ''} (id {order.get('id')})".strip()
+
+
+# --------------------------------------------------------------------------
+# Hovedflyt
+# --------------------------------------------------------------------------
 def process_order(order: dict):
     order_id = order.get("id")
     with _KLAIM_LAAS:
-        if allerede_behandlet(order_id):
-            log.info("Ordre %s er allerede behandlet tidligere - hopper over "
-                      "(duplikat webhook-levering fra Shopify). Ingen ny "
-                      "Gelato-ordre opprettet.", order_id)
+        markor = les_markor(order_id)
+        if _skal_hoppe_over(markor):
+            log.info("Ordre %s har markør status=%s - hopper over (duplikat levering). "
+                     "Ingen ny Gelato-ordre opprettet.", order_id, markor["status"])
             return
-        merk_behandlet(order_id)  # merk FØR vi begynner, inne i låsen
+        if markor and markor["status"] == "pagar":
+            log.warning("Ordre %s: gammel 'pågår'-markør (krasjet instans?) - tar over.", order_id)
+        skriv_markor(order_id, "pagar")
 
-    lyktes = False
+    resultat = "frigi"
     try:
-        lyktes = _send_til_gelato(order)
-    except Exception:
+        resultat = _behandle(order)
+    except Exception as e:
         log.exception("Ordre %s: uventet feil under behandling", order_id)
+        varsle(f":rotating_light: Koteplakat-ordre {_ordrenavn(order)}: uventet feil ({e}). "
+               "Ingenting sendt til Gelato. Sjekk Render-loggen.")
     finally:
-        if not lyktes:
-            # Gelato avviste, ingen linjer, DRY_RUN eller krasj -> frigi markøren,
+        if resultat == "frigi":
+            # Ingen linjer, DRY_RUN, Gelato-feil eller krasj -> frigi markøren,
             # ellers kan ordren aldri sendes på nytt ('Resend webhook').
             fjern_markor(order_id)
 
 
-def _send_til_gelato(order: dict) -> bool:
-    """True KUN hvis Gelato faktisk godtok ordren."""
-    items = build_gelato_items(order)
-    if not items:
-        log.info("Ordre %s: ingen koteplakat-linjer, hopper over.", order.get("id"))
-        return False
+def _behandle(order: dict) -> str:
+    """Returnerer 'sendt', 'holdt' eller 'frigi'. Skriver markør for sendt/holdt."""
+    order_id = order.get("id")
+    klare, problemer = analyser_linjer(order)
+
+    if problemer:
+        # Hold HELE ordren tilbake: ikke send halve ordrer, ikke gjett.
+        for p in problemer:
+            log.error("TRYKKFIL-MANGLER ordre %s: %s", order_id, p)
+        tagget = tag_ordre(order_id)
+        varsle(f":warning: Koteplakat-ordre {_ordrenavn(order)} er HOLDT TILBAKE, ingenting sendt til Gelato.\n"
+               + "\n".join(f"• {p}" for p in problemer)
+               + ("" if tagget else "\n(Ordren ble ikke tagget i Shopify.)"))
+        skriv_markor(order_id, "holdt", problemer=problemer)
+        return "holdt"
+
+    if not klare:
+        log.info("Ordre %s: ingen koteplakat-linjer, hopper over.", order_id)
+        return "frigi"
+
+    items = build_gelato_items(order, klare)
     payload = {
         "orderType": "order",
         "orderReferenceId": f"shopify-{order['id']}",
-        "customerReferenceId": str(order.get("customer", {}).get("id") or order.get("email", "")),
+        "customerReferenceId": str((order.get("customer") or {}).get("id") or order.get("email", "")),
         "currency": order.get("currency", "NOK"),
         "items": items,
         "shipmentMethodUid": SHIPMENT,
         "shippingAddress": gelato_address(order),
     }
     if DRY_RUN:
-        log.info("DRY_RUN - ville sendt til Gelato:\n%s", json.dumps(payload, indent=2, ensure_ascii=False))
-        return False  # ingenting sendt -> ikke la markøren stå
+        logg_payload = {**payload, "shippingAddress": "<utelatt i logg>"}
+        log.info("DRY_RUN - ville sendt til Gelato:\n%s", json.dumps(logg_payload, indent=2, ensure_ascii=False))
+        return "frigi"  # ingenting sendt -> ikke la markøren stå
     r = requests.post(GELATO_URL, headers={"Content-Type": "application/json",
                                            "X-API-KEY": GELATO_API_KEY},
                       data=json.dumps(payload), timeout=60)
     if r.status_code >= 300:
         log.error("Gelato-feil %s: %s", r.status_code, r.text)
-        return False
-    log.info("Gelato-ordre opprettet: %s", r.json().get("id"))
-    return True
+        varsle(f":rotating_light: Gelato avviste koteplakat-ordre {_ordrenavn(order)} "
+               f"(HTTP {r.status_code}). Ingenting trykkes. Sjekk Render-loggen.")
+        return "frigi"
+    gelato_id = r.json().get("id")
+    log.info("Gelato-ordre opprettet: %s", gelato_id)
+    skriv_markor(order_id, "sendt", gelato_id=gelato_id)
+    return "sendt"
 
 
 @app.post("/webhooks/orders-paid")
@@ -266,16 +481,17 @@ async def orders_paid(request: Request, bg: BackgroundTasks):
     # DIAGNOSE: viser hvilken tjeneste/instans og hvilken webhook som mottok ordren.
     # Samme Event-Id to ganger = Shopify leverte samme hendelse flere ganger (retry/abonnement).
     # Ulik Webhook-Id/Host/Render-tjeneste = flere abonnement eller flere tjenester.
-    log.info("WEBHOOK mottatt: ordre=%s topic=%s event_id=%s webhook_id=%s host=%s "
-             "render_tjeneste=%s render_instans=%s",
-             order.get("id"), h.get("X-Shopify-Topic"), h.get("X-Shopify-Event-Id"),
-             h.get("X-Shopify-Webhook-Id"), h.get("host"),
+    log.info("WEBHOOK mottatt: ordre=%s navn=%s topic=%s event_id=%s webhook_id=%s triggered_at=%s "
+             "host=%s render_tjeneste=%s render_instans=%s",
+             order.get("id"), order.get("name"), h.get("X-Shopify-Topic"), h.get("X-Shopify-Event-Id"),
+             h.get("X-Shopify-Webhook-Id"), h.get("X-Shopify-Triggered-At"), h.get("host"),
              os.environ.get("RENDER_SERVICE_NAME"), os.environ.get("RENDER_INSTANCE_ID"))
     bg.add_task(process_order, order)
     return {"ok": True}
 
 
-@app.get("/health")
+# GET + HEAD: eksterne oppetidstjenester (UptimeRobot o.l.) bruker ofte HEAD.
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health():
-    return {"status": "ok", "produkt_uid": GELATO_PRODUCT_UID_50X70}
-
+    return {"status": "ok", "produkt_uid": GELATO_PRODUCT_UID_50X70, "dry_run": DRY_RUN,
+            "admin_api": _admin_tilgjengelig(), "slack": bool(SLACK_URL)}
