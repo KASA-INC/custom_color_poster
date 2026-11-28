@@ -1,0 +1,565 @@
+{%- comment -%}
+  snippets/koteplakat-fargevelger.liquid
+  ---------------------------------------
+  Egendefinert Kartstil (Mørkt/Lyst) + Bakgrunnsfarge-velger for
+  koteplakater, MED live forhåndsvisning av valgt kombinasjon.
+
+  VIKTIG ARKITEKTURVALG: dette scriptet finner IKKE opp egen
+  variant-/handlekurv-logikk. I stedet FINNER og TRIGGER det temaets egne,
+  native variant-inputs (radio/select/knapper) når en fargesirkel klikkes -
+  pris, lagerstatus, "legg i handlekurv" og bildebytte fortsetter dermed å
+  fungere helt uendret, styrt av temaets egen eksisterende kode. Vi bygger
+  bare et penere, todelt utvalg PÅ TOPPEN av det som allerede finnes.
+
+  Forutsetning i Shopify: produktet har to alternativer satt opp akkurat
+  slik (rekkefølge og skrivemåte betyr noe, siden vi matcher tekst):
+    Alternativ 1 "Kartstil": Mørkt, Lyst
+    Alternativ 2 "Bakgrunnsfarge": Bomull, Vinternatt, Sandstein, Himmelblå,
+                                    Rustrød, Skoggrønn, Lyngrosa, Grafitt
+    (nøyaktige navn må stemme med de faktiske variant-alternativ-verdiene)
+
+  Fargesirklene sin farge/rekkefølge hentes helst LIVE fra samme sentrale
+  farger.json som resten av produksjonslinja bruker (samme idé som
+  hent_fargepresets.py) - med en hardkodet FALLBACK_FARGER under, i tilfelle
+  nettverk/CORS svikter, slik at siden ALDRI blir utilgjengelig for kunden.
+
+  Live-forhåndsvisning: bruker TRANSPARENTE PNG-forhåndsvisninger (én per
+  kartstil, lagt over en fargelagt bakgrunn i nettleseren) - fungerer
+  identisk for BÅDE de faste presetene OG egendefinert HSB/hex-farge, uten
+  noen server-tur. Krever at produktet har to bilde-metafelt satt opp:
+    custom.transparent_morkt  (bilde - transparent PNG, mørk kartstil)
+    custom.transparent_lyst   (bilde - transparent PNG, lys kartstil)
+  (bytt navnene i Liquid-delen under om dere bruker andre metafelt-navn)
+
+  Bruk: Custom Liquid-blokk, over kjøpsknappen (samme sted som
+  variant_picker-blokken, eller rett under den):
+    {% raw %}{% render 'koteplakat-fargevelger' %}{% endraw %}
+{%- endcomment -%}
+
+{%- comment -%}
+  IKKE legg til "| image_url: format: 'png'" her - Shopify sin
+  image_url-filter støtter KUN 'pjpg'/'jpg' som format-verdi (bekreftet i
+  offisiell dokumentasjon), ALDRI 'png'. En ugyldig verdi her kan gi en
+  Liquid-feil som stopper resten av siden fra å rendres riktig - bekreftet
+  i praksis: dette var faktisk årsaken til at forhåndsvisningen brått
+  stoppet å laste i det hele tatt. Siden kildefilene allerede ER PNG, skal
+  image_url uten format-parameter beholde dem som PNG som standard.
+{%- endcomment -%}
+{%- assign kfv_png_morkt = product.metafields.custom.transparent_morkt.value | image_url -%}
+{%- assign kfv_png_lyst = product.metafields.custom.transparent_lyst.value | image_url -%}
+
+<div class="kfv" data-png-morkt="{{ kfv_png_morkt | escape }}" data-png-lyst="{{ kfv_png_lyst | escape }}">
+  <div class="kfv-preview-stub" id="kfv-preview-stub" aria-hidden="true"></div>
+
+  <div class="kfv-gruppe">
+    <span class="kfv-lbl">Kartstil</span>
+    <div class="kfv-kartstil" id="kfv-kartstil" role="radiogroup" aria-label="Kartstil">
+      <button type="button" class="kfv-stil-knapp" data-verdi="Mørkt">
+        <span class="kfv-stil-prove kfv-stil-morkt" aria-hidden="true"></span>
+        <span>Mørkt</span>
+      </button>
+      <button type="button" class="kfv-stil-knapp" data-verdi="Lyst">
+        <span class="kfv-stil-prove kfv-stil-lyst" aria-hidden="true"></span>
+        <span>Lyst</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="kfv-gruppe">
+    <span class="kfv-lbl">Bakgrunnsfarge <span class="kfv-valgt-navn" id="kfv-valgt-navn"></span></span>
+    <div class="kfv-farger" id="kfv-farger" role="radiogroup" aria-label="Bakgrunnsfarge"></div>
+
+    <div class="kfv-egen" id="kfv-egen-panel" style="display:none;">
+      <div class="kfv-hsb-rad">
+        <div class="kfv-sv-boks" id="kfv-sv-boks">
+          <canvas id="kfv-sv-canvas" width="200" height="140"></canvas>
+          <div class="kfv-sv-marker" id="kfv-sv-marker"></div>
+        </div>
+        <div class="kfv-hue-boks" id="kfv-hue-boks">
+          <canvas id="kfv-hue-canvas" width="24" height="140"></canvas>
+          <div class="kfv-hue-marker" id="kfv-hue-marker"></div>
+        </div>
+      </div>
+      <div class="kfv-hex-rad">
+        <span class="kfv-hex-forhandsvisning" id="kfv-hex-forhandsvisning"></span>
+        <label for="kfv-hex-input" class="kfv-hex-lbl">HEX</label>
+        <input type="text" id="kfv-hex-input" class="kfv-hex-input" maxlength="7" placeholder="#RRGGBB" autocomplete="off" spellcheck="false">
+      </div>
+      <p class="kfv-egen-note">Egendefinert farge trykkes spesialbestilt - normal leveringstid kan avvike noe.</p>
+    </div>
+  </div>
+</div>
+
+<style>
+  .kfv{display:flex;flex-direction:column;gap:14px;margin:14px 0 18px;}
+  .kfv-preview-stub{display:none;}
+  .kfv-forhandsvisning{position:relative;width:100%;max-width:220px;height:0;padding-bottom:100%;border-radius:10px;overflow:hidden;box-shadow:0 6px 22px rgba(0,0,0,.18);}
+  .kfv-mockup-ramme{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:1;pointer-events:none;}
+  .kfv-poster-boks{position:absolute;left:22.25%;top:12.35%;width:55.50%;height:77.80%;overflow:hidden;z-index:2;}
+  .kfv-forhandsvisning.kfv-in-media{max-width:100%;margin:0 auto;}
+  .kfv-media-box{width:100%;}
+  .kfv-fv-motiv{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background-color:#F2EDE4;transition:background-color .12s ease;mix-blend-mode:multiply;}
+  .kfv-gruppe{display:flex;flex-direction:column;gap:8px;}
+  .kfv-lbl{font-size:13px;font-weight:600;}
+  .kfv-valgt-navn{font-weight:400;color:#767676;}
+  .kfv-kartstil{display:flex;gap:10px;}
+  .kfv-stil-knapp{display:flex;align-items:center;gap:8px;padding:8px 14px;border:1px solid #d5d5d5;border-radius:8px;background:#fff;cursor:pointer;font-size:14px;}
+  .kfv-stil-knapp.on{border-color:#151525;box-shadow:0 0 0 1px #151525;}
+  .kfv-stil-prove{width:16px;height:16px;border-radius:50%;display:inline-block;box-shadow:inset 0 0 0 1px rgba(0,0,0,.15);}
+  .kfv-stil-morkt{background:#151525;}
+  .kfv-stil-lyst{background:#FFEEDD;}
+  .kfv-farger{display:flex;flex-wrap:wrap;gap:10px;}
+  .kfv-farge-knapp{width:34px;height:34px;border-radius:50%;border:2px solid transparent;padding:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(0,0,0,.15);position:relative;}
+  .kfv-farge-knapp.on{border-color:#151525;}
+  .kfv-farge-knapp.utilgjengelig{opacity:.3;cursor:not-allowed;}
+  .kfv-farge-knapp.utilgjengelig::after{content:"";position:absolute;inset:0;background:linear-gradient(to top right,transparent 46%,#151525 48%,#151525 52%,transparent 54%);border-radius:50%;}
+  .kfv-farge-knapp.kfv-egendefinert-knapp{background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red);}
+  .kfv-egen{margin-top:10px;padding:12px;border:1px solid #e4e4e4;border-radius:10px;display:flex;flex-direction:column;gap:10px;max-width:320px;}
+  .kfv-hsb-rad{display:flex;gap:10px;}
+  .kfv-sv-boks{position:relative;width:200px;height:140px;border-radius:6px;overflow:hidden;cursor:crosshair;}
+  .kfv-sv-boks canvas{display:block;width:100%;height:100%;}
+  .kfv-sv-marker{position:absolute;width:12px;height:12px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.5),inset 0 0 0 1px rgba(0,0,0,.2);transform:translate(-6px,-6px);pointer-events:none;}
+  .kfv-hue-boks{position:relative;width:24px;height:140px;border-radius:6px;overflow:hidden;cursor:pointer;}
+  .kfv-hue-boks canvas{display:block;width:100%;height:100%;}
+  .kfv-hue-marker{position:absolute;left:0;right:0;height:4px;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.5);transform:translateY(-2px);pointer-events:none;}
+  .kfv-hex-rad{display:flex;align-items:center;gap:8px;}
+  .kfv-hex-forhandsvisning{width:28px;height:28px;border-radius:6px;box-shadow:inset 0 0 0 1px rgba(0,0,0,.15);flex:none;}
+  .kfv-hex-lbl{font-size:12px;color:#767676;}
+  .kfv-hex-input{width:100px;padding:6px 8px;font-size:14px;border:1px solid #cfcfcf;border-radius:6px;text-transform:uppercase;}
+  .kfv-egen-note{font-size:11px;color:#999;margin:0;}
+</style>
+
+<script>
+(function(){
+  if(window.__kfvInit) return; window.__kfvInit=1;
+
+  // Samme sentrale farger.json som resten av produksjonslinja bruker (se
+  // hent_fargepresets.py) - erstatt URL-en under med den faktiske
+  // Dropbox-delingslenken (husk ?dl=1 på slutten).
+  var FARGER_URL = 'https://www.dropbox.com/scl/fi/uhp3y93ouise5f2ipbjaf/farger.json?rlkey=u85ttwi5j7q3bhuk8gxo3f2zy&dl=1';
+
+  // Hardkodet fallback - MÅ holdes i samme rekkefølge/navn som farger.json,
+  // slik at siden aldri blir utilgjengelig selv om nettverk/CORS svikter.
+  var FALLBACK_FARGER = [
+    {navn:'Bomull', hex:'#F2EDE4'},
+    {navn:'Vinternatt', hex:'#1B2540'},
+    {navn:'Sandstein', hex:'#D8C7AE'},
+    {navn:'Himmelblå', hex:'#3E6E96'},
+    {navn:'Rustrød', hex:'#8C4A34'},
+    {navn:'Skoggrønn', hex:'#39503F'},
+    {navn:'Lyngrosa', hex:'#C9938A'},
+    {navn:'Grafitt', hex:'#3A3A3C'}
+  ];
+
+  var S = {kartstil:'Mørkt', farge:null, egendefinertAktiv:false, egendefinertHex:'#8C4A34'};   // tilstand som overlever at temaet bygger seksjonen på nytt
+  var farger = FALLBACK_FARGER.slice();
+  var kartstilEl, fargerEl, valgtNavnEl, egenPanelEl, svCanvas, svMarker, hueCanvas, hueMarker, hexInput, hexForhandsvisning;
+  var pngMorkt, pngLyst;
+  var MEDIA_SELECTOR = '';   // sett hvis auto-deteksjon bommer, f.eks. '.product__media-wrapper'
+  // Universell mockup-ramme (samme fil for ALLE produkter) - last opp til
+  // Shopify sitt eget filbibliotek (IKKE Dropbox - samme CORS-begrensning
+  // som farger.json ville truffet), og lim inn den offentlige URL-en her.
+  var MOCKUP_URL = 'https://cdn.shopify.com/s/files/1/1230/4968/files/KASA_Mockup_Plakatlist.png?v=1786699641';
+  var live = document.createElement('div');   // egen preview-node eid av JS - gjenbrukes, aldri duplikat-ID
+  live.className = 'kfv-forhandsvisning';
+  live.innerHTML =
+    '<img class="kfv-mockup-ramme" id="kfv-mockup-ramme" alt="" aria-hidden="true">' +
+    '<div class="kfv-poster-boks" id="kfv-poster-boks">' +
+      '<img class="kfv-fv-motiv" id="kfv-fv-motiv" alt="Forhåndsvisning">' +
+    '</div>';
+  var fvMotivEl = live.querySelector('#kfv-fv-motiv');
+  var mockupRammeEl = live.querySelector('#kfv-mockup-ramme');
+  if(MOCKUP_URL) mockupRammeEl.src = MOCKUP_URL;
+  else mockupRammeEl.style.display = 'none';   // ingen mockup satt opp ennå - vis kun det flate kartet, ikke et ødelagt bilde
+  var hsb = {h:15, s:63, b:55};   // tilsvarer #8C4A34 (Rustrød) som startpunkt for egendefinert
+  var mirrors = [];   // skjulte line-item properties i alle handlekurv-skjemaer, for egendefinert hex
+
+  function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+  // --- live forhåndsvisning: transparent PNG (riktig kartstil) lagt over
+  // en fargelagt bakgrunn - fungerer likt for BÅDE presets og egendefinert,
+  // helt uten server-tur ---
+  function fargeTilHex(navn){
+    var f = farger.filter(function(x){return x.navn===navn;})[0];
+    return f ? f.hex : null;
+  }
+  function oppdaterForhandsvisning(){
+    if(!fvMotivEl) return;
+    var hex = S.egendefinertAktiv ? S.egendefinertHex : (fargeTilHex(S.farge) || '#F2EDE4');
+    // !important via setProperty - siste sikkerhetsnett mot at noe i
+    // temaets egen CSS skulle overstyre denne bakgrunnsfargen, bekreftet
+    // i praksis at bakgrunnsfargen ellers ble hvit uansett hva som ble
+    // satt til vanlig .style.backgroundColor.
+    fvMotivEl.style.setProperty('background-color', hex, 'important');
+    var kilde = S.kartstil==='Lyst' ? pngLyst : pngMorkt;
+    if(kilde && fvMotivEl.src!==kilde) fvMotivEl.src = kilde;
+  }
+
+  // --- HSB <-> RGB <-> HEX-konvertering ---
+  function hsbTilRgb(h,s,b){
+    s/=100; b/=100;
+    var k=function(n){return (n+h/60)%6;};
+    var f=function(n){return b-b*s*Math.max(0,Math.min(k(n),4-k(n),1));};
+    return [Math.round(f(5)*255), Math.round(f(3)*255), Math.round(f(1)*255)];
+  }
+  function rgbTilHex(r,g,b){
+    return '#'+[r,g,b].map(function(x){return ('0'+x.toString(16)).slice(-2);}).join('').toUpperCase();
+  }
+  function hexTilRgb(hex){
+    hex = hex.replace('#','');
+    if(hex.length===3) hex = hex.split('').map(function(c){return c+c;}).join('');
+    if(!/^[0-9a-fA-F]{6}$/.test(hex)) return null;
+    return [parseInt(hex.substr(0,2),16), parseInt(hex.substr(2,2),16), parseInt(hex.substr(4,2),16)];
+  }
+  function rgbTilHsb(r,g,b){
+    r/=255; g/=255; b/=255;
+    var maxV=Math.max(r,g,b), minV=Math.min(r,g,b), d=maxV-minV;
+    var h=0;
+    if(d!==0){
+      if(maxV===r) h=((g-b)/d)%6;
+      else if(maxV===g) h=(b-r)/d+2;
+      else h=(r-g)/d+4;
+      h*=60; if(h<0) h+=360;
+    }
+    var s = maxV===0 ? 0 : d/maxV;
+    return {h:h, s:s*100, b:maxV*100};
+  }
+  function gjeldendeHex(){
+    var rgb = hsbTilRgb(hsb.h, hsb.s, hsb.b);
+    return rgbTilHex(rgb[0], rgb[1], rgb[2]);
+  }
+
+  // --- tegn SV-boks (metning/lyshet for gjeldende fargetone) og fargetone-bar ---
+  function tegnSvBoks(){
+    if(!svCanvas) return;
+    var ctx = svCanvas.getContext('2d'), w=svCanvas.width, h=svCanvas.height;
+    var rgb = hsbTilRgb(hsb.h, 100, 100);
+    ctx.fillStyle = 'rgb('+rgb[0]+','+rgb[1]+','+rgb[2]+')';
+    ctx.fillRect(0,0,w,h);
+    var hvitGrad = ctx.createLinearGradient(0,0,w,0);
+    hvitGrad.addColorStop(0,'rgba(255,255,255,1)'); hvitGrad.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle = hvitGrad; ctx.fillRect(0,0,w,h);
+    var svartGrad = ctx.createLinearGradient(0,0,0,h);
+    svartGrad.addColorStop(0,'rgba(0,0,0,0)'); svartGrad.addColorStop(1,'rgba(0,0,0,1)');
+    ctx.fillStyle = svartGrad; ctx.fillRect(0,0,w,h);
+  }
+  function tegnHueBar(){
+    if(!hueCanvas) return;
+    var ctx = hueCanvas.getContext('2d'), w=hueCanvas.width, h=hueCanvas.height;
+    var grad = ctx.createLinearGradient(0,0,0,h);
+    for(var i=0;i<=6;i++){
+      var rgb = hsbTilRgb(i*60, 100, 100);
+      grad.addColorStop(i/6, 'rgb('+rgb[0]+','+rgb[1]+','+rgb[2]+')');
+    }
+    ctx.fillStyle = grad; ctx.fillRect(0,0,w,h);
+  }
+  function oppdaterMarkorer(){
+    if(svMarker){ svMarker.style.left=(hsb.s/100*200)+'px'; svMarker.style.top=((100-hsb.b)/100*140)+'px'; }
+    if(hueMarker){ hueMarker.style.top=(hsb.h/360*140)+'px'; }
+  }
+  function oppdaterHexVisning(){
+    var hex = gjeldendeHex();
+    if(hexInput && document.activeElement!==hexInput) hexInput.value = hex;
+    if(hexForhandsvisning) hexForhandsvisning.style.background = hex;
+    S.egendefinertHex = hex;
+    oppdaterForhandsvisning();
+  }
+
+  function settFraHsb(){ tegnSvBoks(); oppdaterMarkorer(); oppdaterHexVisning(); synkBakgrunnsfargeEgenskap(); }
+  function settFraHex(hex){
+    var rgb = hexTilRgb(hex);
+    if(!rgb) return false;
+    hsb = rgbTilHsb(rgb[0], rgb[1], rgb[2]);
+    tegnSvBoks(); tegnHueBar(); oppdaterMarkorer();
+    if(hexForhandsvisning) hexForhandsvisning.style.background = rgbTilHex(rgb[0],rgb[1],rgb[2]);
+    S.egendefinertHex = rgbTilHex(rgb[0],rgb[1],rgb[2]);
+    synkBakgrunnsfargeEgenskap();
+    oppdaterForhandsvisning();
+    return true;
+  }
+
+  function koblSvDrag(){
+    var aktiv=false;
+    function oppdater(e){
+      var rect=svCanvas.getBoundingClientRect();
+      var pt=(e.touches?e.touches[0]:e);
+      var x=Math.max(0,Math.min(pt.clientX-rect.left, rect.width));
+      var y=Math.max(0,Math.min(pt.clientY-rect.top, rect.height));
+      hsb.s = x/rect.width*100; hsb.b = 100-(y/rect.height*100);
+      oppdaterMarkorer(); oppdaterHexVisning(); synkBakgrunnsfargeEgenskap();
+    }
+    svMarker.parentNode.addEventListener('mousedown', function(e){ aktiv=true; oppdater(e); });
+    svMarker.parentNode.addEventListener('touchstart', function(e){ aktiv=true; oppdater(e); }, {passive:true});
+    document.addEventListener('mousemove', function(e){ if(aktiv) oppdater(e); });
+    document.addEventListener('touchmove', function(e){ if(aktiv) oppdater(e); }, {passive:true});
+    document.addEventListener('mouseup', function(){ aktiv=false; });
+    document.addEventListener('touchend', function(){ aktiv=false; });
+  }
+  function koblHueDrag(){
+    var aktiv=false;
+    function oppdater(e){
+      var rect=hueCanvas.getBoundingClientRect();
+      var pt=(e.touches?e.touches[0]:e);
+      var y=Math.max(0,Math.min(pt.clientY-rect.top, rect.height));
+      hsb.h = y/rect.height*360;
+      tegnSvBoks(); oppdaterMarkorer(); oppdaterHexVisning(); synkBakgrunnsfargeEgenskap();
+    }
+    hueMarker.parentNode.addEventListener('mousedown', function(e){ aktiv=true; oppdater(e); });
+    hueMarker.parentNode.addEventListener('touchstart', function(e){ aktiv=true; oppdater(e); }, {passive:true});
+    document.addEventListener('mousemove', function(e){ if(aktiv) oppdater(e); });
+    document.addEventListener('touchmove', function(e){ if(aktiv) oppdater(e); }, {passive:true});
+    document.addEventListener('mouseup', function(){ aktiv=false; });
+    document.addEventListener('touchend', function(){ aktiv=false; });
+  }
+
+  // --- ALLE farger (både faste presets OG egendefinert) er nå IKKE ferdig-
+  // rendrede varianter - "Bakgrunnsfarge" finnes ikke lenger som Shopify-
+  // variant i det hele tatt (kun "Kartstil"). Fargekoden følger ALLTID
+  // bestillingen som en skjult line-item property (samme mønster som
+  // Dato/Sted i moon-personalizer.liquid), og behandles automatisk av
+  // 10_behandle_egendefinerte_bestillinger.py - uansett om fargen kom fra
+  // en fast preset-sirkel eller HSB-velgeren. ---
+  // 28.11.2026: BÅDE Kartstil og Bakgrunnsfarge følger linjen som skjulte
+  // line-item properties. Kartstil er IKKE en variant lenger (produktene har
+  // kun Default Title) - før denne fiksen nådde Kartstil aldri ordren, og
+  // webhooken trykket alt som Mørkt.
+  // Kun skjema for DETTE produktet (variant-id), ikke anbefalte produkter o.l.
+  var KFV_VARIANTER = '{{ product.variants | map: "id" | join: "," }}'.split(',');
+  function erEgetSkjema(form){
+    var id = form.querySelector('[name="id"]');
+    return !id || KFV_VARIANTER.indexOf(String(id.value)) !== -1;
+  }
+  function gjeldendeEgenskaper(){
+    return {
+      'Kartstil': S.kartstil,
+      'Bakgrunnsfarge (hex)': S.egendefinertAktiv ? S.egendefinertHex : (fargeTilHex(S.farge) || S.egendefinertHex)
+    };
+  }
+  function synkBakgrunnsfargeEgenskap(){   // navnet beholdt - kalles fra mange steder
+    var v = gjeldendeEgenskaper();
+    Array.prototype.forEach.call(document.querySelectorAll('form[action*="/cart/add"]'), function(form){
+      if(!erEgetSkjema(form)) return;
+      Object.keys(v).forEach(function(navn){
+        var i = form.querySelector('input[name="properties[' + navn + ']"]');
+        if(!i){
+          i = document.createElement('input'); i.type='hidden';
+          i.name='properties[' + navn + ']'; form.appendChild(i);
+        }
+        i.value = v[navn] || '';
+      });
+    });
+  }
+  function wireEgendefinertForms(){ synkBakgrunnsfargeEgenskap(); }
+  // Sikkerhetsnett: fyll inn rett før HVER innsending/klikk i et handlekurv-
+  // skjema (capture-fasen kjører før temaets egen submit-handler som bygger
+  // FormData), også i skjema som har dukket opp etter at siden lastet.
+  ['submit','click'].forEach(function(ev){
+    document.addEventListener(ev, function(e){
+      if(e.target && e.target.closest && e.target.closest('form[action*="/cart/add"]')) synkBakgrunnsfargeEgenskap();
+    }, true);
+  });
+
+  // --- hent ferske farger fra sentral kilde, med stille fallback ---
+  function hentFargerLive(){
+    if(!FARGER_URL || typeof fetch !== 'function') return;
+    try {
+      fetch(FARGER_URL).then(function(r){return r.json();}).then(function(d){
+        if(d && Array.isArray(d.farger) && d.farger.length){
+          farger = d.farger;
+          byggFargeknapper();
+          oppdaterValgtTilgjengelighet();
+        }
+      }).catch(function(){ /* stille fallback til FALLBACK_FARGER - ikke la kunden se noen feil */ });
+    } catch(e) { /* svært gamle nettlesere uten ekte fetch-støtte - fallback-lista brukes uendret */ }
+  }
+
+  // --- finn temaets EGEN variant-input for en gitt alternativ-verdi, og trigg den ---
+  function finnVariantInput(alternativNavn, verdi){
+    // Dekker de vanligste mønstrene på tvers av Shopify-tema: radio-input,
+    // <select>, eller knapp-baserte "fieldset"-varianter (Dawn-aktige tema).
+    var alle = document.querySelectorAll(
+      'input[type="radio"][name*="' + alternativNavn + '" i], ' +
+      'select[name*="' + alternativNavn + '" i], ' +
+      'input[type="radio"][data-option-name="' + alternativNavn + '"], ' +
+      '[data-value]'
+    );
+    for(var i=0;i<alle.length;i++){
+      var el=alle[i];
+      var elVerdi = el.value || el.getAttribute('data-value') || el.getAttribute('value') || '';
+      if(elVerdi.trim().toLowerCase()===verdi.trim().toLowerCase()) return el;
+    }
+    // Fallback: let etter en synlig <label>/knapp med nøyaktig denne teksten
+    var kandidater = document.querySelectorAll('label, button, span');
+    for(var j=0;j<kandidater.length;j++){
+      if(kandidater[j].textContent.trim().toLowerCase()===verdi.trim().toLowerCase()){
+        var input = kandidater[j].querySelector('input') ||
+          (kandidater[j].getAttribute('for') && document.getElementById(kandidater[j].getAttribute('for')));
+        if(input) return input;
+        return kandidater[j];   // knapp-basert tema uten skjult input - klikk elementet selv
+      }
+    }
+    return null;
+  }
+
+  function triggVariantValg(alternativNavn, verdi){
+    var el = finnVariantInput(alternativNavn, verdi);
+    if(!el) return false;
+    if(el.tagName==='SELECT'){
+      el.value = verdi; el.dispatchEvent(new Event('change', {bubbles:true}));
+    } else if(el.tagName==='INPUT'){
+      el.checked = true;
+      el.dispatchEvent(new Event('input', {bubbles:true}));
+      el.dispatchEvent(new Event('change', {bubbles:true}));
+      el.click();   // enkelte tema lytter kun på klikk, ikke bare change
+    } else {
+      el.click();
+    }
+    return true;
+  }
+
+  function velgKartstil(verdi){
+    S.kartstil = verdi;
+    Array.prototype.forEach.call(kartstilEl.querySelectorAll('.kfv-stil-knapp'), function(b){
+      b.classList.toggle('on', b.getAttribute('data-verdi')===verdi);
+    });
+    synkBakgrunnsfargeEgenskap();   // Kartstil er en egenskap, ikke en variant (ingen triggVariantValg)
+    oppdaterValgtTilgjengelighet();
+    oppdaterForhandsvisning();
+  }
+
+  function velgFarge(navn){
+    S.farge = navn;
+    Array.prototype.forEach.call(fargerEl.querySelectorAll('.kfv-farge-knapp'), function(b){
+      b.classList.toggle('on', b.getAttribute('data-navn')===navn);
+    });
+    if(valgtNavnEl) valgtNavnEl.textContent = navn ? '– '+navn : '';
+    synkBakgrunnsfargeEgenskap();   // "Bakgrunnsfarge" finnes ikke som Shopify-variant lenger - kun egenskap
+    oppdaterForhandsvisning();
+  }
+
+  // --- "Bakgrunnsfarge" er ikke en variant lenger, så det er ingenting å
+  // markere som "utilgjengelig" (utsolgt) her - denne funksjonen er
+  // beholdt tom/no-op i tilfelle fremtidig bruk, IKKE fjernet helt, siden
+  // watch() fortsatt kaller den ved DOM-endringer. ---
+  function oppdaterValgtTilgjengelighet(){
+    Array.prototype.forEach.call(fargerEl.querySelectorAll('.kfv-farge-knapp'), function(b){
+      b.classList.remove('utilgjengelig');   // "Bakgrunnsfarge" er ikke en variant lenger, aldri utsolgt på den måten
+    });
+  }
+
+  function byggFargeknapper(){
+    fargerEl.innerHTML = farger.map(function(f){
+      return '<button type="button" class="kfv-farge-knapp" data-navn="'+esc(f.navn)+'" '+
+        'style="background:'+esc(f.hex)+'" title="'+esc(f.navn)+'" aria-label="'+esc(f.navn)+'"></button>';
+    }).join('') + '<button type="button" class="kfv-farge-knapp kfv-egendefinert-knapp" data-navn="Egendefinert" '+
+      'title="Velg din egen farge" aria-label="Egendefinert farge"></button>';
+    Array.prototype.forEach.call(fargerEl.querySelectorAll('.kfv-farge-knapp'), function(b){
+      b.addEventListener('click', function(){
+        if(b.classList.contains('utilgjengelig')) return;
+        var navn = b.getAttribute('data-navn');
+        if(navn==='Egendefinert'){ velgEgendefinert(); }
+        else { S.egendefinertAktiv=false; if(egenPanelEl) egenPanelEl.style.display='none'; velgFarge(navn); }
+      });
+    });
+    if(!S.farge && farger.length) velgFarge(farger[0].navn);
+    else if(S.farge) velgFarge(S.farge);
+  }
+
+  function velgEgendefinert(){
+    S.egendefinertAktiv = true; S.farge = 'Egendefinert';
+    Array.prototype.forEach.call(fargerEl.querySelectorAll('.kfv-farge-knapp'), function(b){
+      b.classList.toggle('on', b.getAttribute('data-navn')==='Egendefinert');
+    });
+    if(valgtNavnEl) valgtNavnEl.textContent = '– egendefinert';
+    if(egenPanelEl) egenPanelEl.style.display='flex';
+    tegnSvBoks(); tegnHueBar(); oppdaterMarkorer(); oppdaterHexVisning();
+    synkBakgrunnsfargeEgenskap();
+    oppdaterForhandsvisning();
+  }
+
+  // --- plasser vår egen preview-node i media-kolonnen (samme mønster som
+  // moon-personalizer.liquid sin placePreview() - bekreftet fungerende
+  // løsning for nettopp dette problemet på de andre live-preview-
+  // produktene) - fallback: der stub-elementet fra Liquid ligger ---
+  function placePreview(){
+    var sels = MEDIA_SELECTOR ? [MEDIA_SELECTOR] :
+      ['.product__media-wrapper', '.product__column-media', '.product-media-container',
+       '.product__media-gallery', 'media-gallery', '.product-single__media-wrapper',
+       '.product-gallery', '.product__media-list'];
+    var host = null;
+    for(var i=0; i<sels.length; i++){ var el=document.querySelector(sels[i]); if(el){ host=el; break; } }
+    var stub = document.getElementById('kfv-preview-stub');
+    if(host){
+      var box = host.querySelector('.kfv-media-box');
+      if(!box){ box=document.createElement('div'); box.className='kfv-media-box'; host.appendChild(box); }
+      if(live.parentNode !== box){ live.classList.add('kfv-in-media'); box.appendChild(live); }
+      Array.prototype.forEach.call(host.children, function(ch){
+        if(!ch.classList.contains('kfv-media-box')) ch.style.display='none';
+      });
+      if(stub) stub.style.display='none';
+    } else if(stub && live.parentNode !== stub.parentNode){
+      live.classList.remove('kfv-in-media'); stub.parentNode.insertBefore(live, stub); stub.style.display='none';
+    }
+  }
+
+  // --- (re)koble knappene; gjenopprett valg fra tilstanden om temaet bygde seksjonen på nytt ---
+  function bind(){
+    var k = document.getElementById('kfv-kartstil');
+    if(!k) return false;
+    var fresh = k !== kartstilEl;
+    kartstilEl = k;
+    fargerEl = document.getElementById('kfv-farger');
+    valgtNavnEl = document.getElementById('kfv-valgt-navn');
+    egenPanelEl = document.getElementById('kfv-egen-panel');
+    svCanvas = document.getElementById('kfv-sv-canvas');
+    svMarker = document.getElementById('kfv-sv-marker');
+    hueCanvas = document.getElementById('kfv-hue-canvas');
+    hueMarker = document.getElementById('kfv-hue-marker');
+    hexInput = document.getElementById('kfv-hex-input');
+    hexForhandsvisning = document.getElementById('kfv-hex-forhandsvisning');
+    var kfvRot = document.querySelector('.kfv');
+    if(kfvRot){
+      pngMorkt = kfvRot.getAttribute('data-png-morkt') || '';
+      pngLyst = kfvRot.getAttribute('data-png-lyst') || '';
+    }
+    if(fresh){
+      Array.prototype.forEach.call(kartstilEl.querySelectorAll('.kfv-stil-knapp'), function(b){
+        b.addEventListener('click', function(){ velgKartstil(b.getAttribute('data-verdi')); });
+      });
+      byggFargeknapper();
+      velgKartstil(S.kartstil);
+      koblSvDrag(); koblHueDrag();
+      hexInput.addEventListener('input', function(){
+        var v = hexInput.value.trim();
+        if(v && v[0]!=='#') v='#'+v;
+        if(hexTilRgb(v)) settFraHex(v);
+      });
+      if(S.egendefinertAktiv) velgEgendefinert();
+      oppdaterForhandsvisning();
+    }
+    return true;
+  }
+
+  function refresh(){ bind(); oppdaterValgtTilgjengelighet(); wireEgendefinertForms(); placePreview(); }
+
+  // --- oppdag at temaet bygde seksjonen på nytt (variant-/formatbytte) og re-koble alt ---
+  function watch(){
+    if(!window.MutationObserver) return;
+    var t=null;
+    new MutationObserver(function(){
+      clearTimeout(t);
+      t=setTimeout(function(){
+        var inputsReplaced = !!document.getElementById('kfv-kartstil') && document.getElementById('kfv-kartstil')!==kartstilEl;
+        if(inputsReplaced) refresh();
+        else oppdaterValgtTilgjengelighet();   // format/pris kan endre tilgjengelighet uten å bytte selve DOM-noden
+      }, 150);
+    }).observe(document.body, {childList:true, subtree:true, attributes:true, attributeFilter:['class','disabled','aria-disabled']});
+  }
+
+  function init(){
+    bind(); hentFargerLive(); watch(); wireEgendefinertForms(); placePreview();
+    setTimeout(refresh, 800);   // sikkerhetsnett om temaet rendrer seksjonen sent
+  }
+  if(document.readyState!=='loading'){init();}else{document.addEventListener('DOMContentLoaded',init);}
+})();
+</script>
