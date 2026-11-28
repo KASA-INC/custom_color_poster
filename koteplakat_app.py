@@ -528,6 +528,29 @@ async def orders_paid(request: Request, bg: BackgroundTasks):
     return {"ok": True}
 
 
+def _sjekk_shopify_tilgang():
+    """Ved oppstart: hent token og skriv i loggen om Shopify-tilgangen virker,
+    så feil i SHOPIFY_*-variablene oppdages før en ordre trenger varsling."""
+    if not _admin_tilgjengelig():
+        log.warning("OPPSTART: Shopify-tilgang ikke satt opp - ordrer kan ikke tagges, ingen e-postvarsler.")
+        return
+    try:
+        r = requests.get(f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/shop.json",
+                         params={"fields": "name"}, headers={"X-Shopify-Access-Token": _shopify_token()}, timeout=15)
+        if r.ok:
+            log.info("OPPSTART: Shopify-tilgang OK (%s)", r.json().get("shop", {}).get("name"))
+        else:
+            log.error("OPPSTART: Shopify svarte %s - varsler vil IKKE komme fram: %s", r.status_code, r.text[:200])
+    except Exception as e:
+        log.error("OPPSTART: Shopify-tilgang feilet - varsler vil IKKE komme fram: %s", e)
+
+
+@app.on_event("startup")
+def _oppstart():
+    # I egen tråd, så kaldstart (og svaret til Shopify) ikke forsinkes.
+    threading.Thread(target=_sjekk_shopify_tilgang, daemon=True).start()
+
+
 # GET + HEAD: eksterne oppetidstjenester (UptimeRobot o.l.) bruker ofte HEAD.
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
