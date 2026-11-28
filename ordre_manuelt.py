@@ -70,6 +70,7 @@ def main():
                    help="LINJE_ID=Kartstil,#hex[,offentlig-url]  (kan gjentas)")
     p.add_argument("--referanse-suffiks", default="manuell",
                    help="Legges på Gelato orderReferenceId, så den ikke kolliderer med webhookens")
+    p.add_argument("--adresse-fra-ordre", help="Shopify ordre-ID å hente leveringsadresse fra (standard: --ordre)")
     p.add_argument("--lagre-pdf", help="Mappe å lagre komponerte PDF-er i (for kontroll)")
     p.add_argument("--send", action="store_true", help="Last opp og SEND til Gelato. Uten dette: tørrkjøring")
     a = p.parse_args()
@@ -108,10 +109,11 @@ def main():
         "currency": ordre.get("currency", "NOK"),
         "items": items,
         "shipmentMethodUid": app.SHIPMENT,
-        "shippingAddress": app.gelato_address(ordre),
+        "shippingAddress": app.gelato_address(hent_ordre(a.adresse_fra_ordre) if a.adresse_fra_ordre else ordre),
     }
     adr = payload["shippingAddress"]
-    print(f"Leveres til: {adr['firstName']} {adr['lastName']}, {adr['postCode']} {adr['city']}, {adr['country']}")
+    print(f"Leveres til: {adr['firstName']} {adr['lastName']}, {adr['postCode']} {adr['city']}, {adr['country']}"
+          + (f" (adresse fra ordre {a.adresse_fra_ordre})" if a.adresse_fra_ordre else ""))
     if not a.send:
         vis = {**payload, "shippingAddress": "<se linjen over>"}
         print("TØRRKJØRING - ville sendt til Gelato:\n" + json.dumps(vis, indent=2, ensure_ascii=False))
