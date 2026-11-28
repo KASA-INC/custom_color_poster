@@ -16,9 +16,12 @@ GJETTER ALDRI (endret 28. nov 2026 etter Lillesand/Trysil-hendelsene):
   En linje som tilhører koteplakat-serien, men mangler Kartstil eller
   Bakgrunnsfarge, eller der kilde-PDF-en ikke finnes, sendes IKKE til
   Gelato. Hele ordren HOLDES TILBAKE, logges med prefikset
-  "TRYKKFIL-MANGLER", merkes med Shopify-taggen `trykkfil-mangler`
-  (krever SHOPIFY_ADMIN_TOKEN) og varsles på Slack (krever
-  VARSEL_SLACK_WEBHOOK_URL). Følg opp manuelt.
+  "TRYKKFIL-MANGLER" og merkes med Shopify-taggen `trykkfil-mangler`.
+  Gelato-avvisning gir `gelato-feil`, krasj gir `koteplakat-feil`.
+  VARSLING PÅ E-POST: Shopify Flow ("Order tags added" -> "Send internal
+  email") sender e-post når ordren får en av taggene. Taggingen krever
+  SHOPIFY_SHOP + SHOPIFY_CLIENT_ID/SHOPIFY_CLIENT_SECRET (eller fast
+  SHOPIFY_ADMIN_TOKEN). Slack er valgfritt (VARSEL_SLACK_WEBHOOK_URL).
 
 Kjør: uvicorn koteplakat_app:app  (Render/Railway/Fly/VPS - alltid på)
 Alle hemmeligheter settes som miljøvariabler.
@@ -28,7 +31,8 @@ tagging/varsling og med svakere gjenkjenning av koteplakat-linjer):
   SHOPIFY_WEBHOOK_SECRET, GELATO_API_KEY, GELATO_SHIPMENT_METHOD,
   GELATO_PRODUCT_UID_50X70, DRY_RUN, S3_BUCKET, S3_REGION, S3_ENDPOINT,
   PUBLIC_BASE_URL, KILDER_PREFIX, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
-  NYE: SHOPIFY_SHOP (f.eks. xxx.myshopify.com), SHOPIFY_ADMIN_TOKEN
+  NYE: SHOPIFY_SHOP (f.eks. xxx.myshopify.com), SHOPIFY_CLIENT_ID +
+       SHOPIFY_CLIENT_SECRET (eller SHOPIFY_ADMIN_TOKEN)
        (scopes read_products, write_orders), SHOPIFY_API_VERSION,
        VARSEL_SLACK_WEBHOOK_URL, KOTEPLAKAT_TEMPLATE_SUFFIX,
        KOTEPLAKAT_PRODUKTTYPE
@@ -72,13 +76,18 @@ KILDER_PREFIX = os.environ.get("KILDER_PREFIX", "kilder")   # der transparente m
 
 # Shopify Admin API (valgfritt): sikker gjenkjenning av koteplakat-produkter + tagging av ordre
 SHOPIFY_SHOP        = os.environ.get("SHOPIFY_SHOP", "").strip().removeprefix("https://").rstrip("/")
-SHOPIFY_ADMIN_TOKEN = os.environ.get("SHOPIFY_ADMIN_TOKEN", "")
-SHOPIFY_API_VERSION = os.environ.get("SHOPIFY_API_VERSION", "2025-10")
+SHOPIFY_ADMIN_TOKEN = os.environ.get("SHOPIFY_ADMIN_TOKEN", "")      # fast token (eldre apper)
+SHOPIFY_CLIENT_ID     = os.environ.get("SHOPIFY_CLIENT_ID", "")       # Dev Dashboard-app: token hentes
+SHOPIFY_CLIENT_SECRET = os.environ.get("SHOPIFY_CLIENT_SECRET", "")   # selv og fornyes (utløper etter 24 t)
+SHOPIFY_API_VERSION = os.environ.get("SHOPIFY_API_VERSION", "2026-10")
 TEMPLATE_SUFFIX     = os.environ.get("KOTEPLAKAT_TEMPLATE_SUFFIX", "koteplakater")
 PRODUKTTYPE         = os.environ.get("KOTEPLAKAT_PRODUKTTYPE", "Koteplakater")
 SLACK_URL           = os.environ.get("VARSEL_SLACK_WEBHOOK_URL", "")
 
-MANGLER_TAG = "trykkfil-mangler"
+# Shopify-tagger. Shopify Flow sender e-post når en ordre får en av disse.
+MANGLER_TAG = "trykkfil-mangler"     # holdt tilbake: manglende valg/kilde, ikke sendt til Gelato
+GELATO_FEIL_TAG = "gelato-feil"      # Gelato avviste ordren
+UVENTET_FEIL_TAG = "koteplakat-feil" # krasj i behandlingen
 
 # Motivnavn som deler filnavn på R2 (to kommuner, ett kart) - må ALDRI trykkes
 # automatisk før filnavnene har fått kommunenummer.
@@ -179,8 +188,30 @@ def upload_pdf(data: bytes, key: str) -> str:
 _produkt_cache: dict = {}
 
 
+_token_cache = {"token": "", "utloper": 0.0}
+_TOKEN_LAAS = threading.Lock()
+
+
 def _admin_tilgjengelig() -> bool:
-    return bool(SHOPIFY_SHOP and SHOPIFY_ADMIN_TOKEN)
+    return bool(SHOPIFY_SHOP and (SHOPIFY_ADMIN_TOKEN or (SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET)))
+
+
+def _shopify_token() -> str:
+    """Fast token hvis satt, ellers client credentials-token som caches og
+    fornyes 10 minutter før den utløper (Dev Dashboard-apper, 24 t levetid)."""
+    if SHOPIFY_ADMIN_TOKEN:
+        return SHOPIFY_ADMIN_TOKEN
+    with _TOKEN_LAAS:
+        if _token_cache["token"] and time.time() < _token_cache["utloper"] - 600:
+            return _token_cache["token"]
+        r = requests.post(f"https://{SHOPIFY_SHOP}/admin/oauth/access_token",
+                          data={"grant_type": "client_credentials", "client_id": SHOPIFY_CLIENT_ID,
+                                "client_secret": SHOPIFY_CLIENT_SECRET}, timeout=15)
+        r.raise_for_status()
+        d = r.json()
+        _token_cache.update(token=d["access_token"], utloper=time.time() + int(d.get("expires_in", 86399)))
+        log.info("Hentet ny Shopify-token (scope=%s)", d.get("scope"))
+        return _token_cache["token"]
 
 
 def hent_produktinfo(product_id):
@@ -193,7 +224,7 @@ def hent_produktinfo(product_id):
         r = requests.get(
             f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/products/{product_id}.json",
             params={"fields": "id,template_suffix,product_type"},
-            headers={"X-Shopify-Access-Token": SHOPIFY_ADMIN_TOKEN}, timeout=15)
+            headers={"X-Shopify-Access-Token": _shopify_token()}, timeout=15)
         if r.status_code != 200:
             log.warning("Shopify produktoppslag %s ga %s", product_id, r.status_code)
             return None
@@ -207,14 +238,14 @@ def hent_produktinfo(product_id):
 
 def tag_ordre(order_id, tag: str = MANGLER_TAG) -> bool:
     if not _admin_tilgjengelig():
-        log.warning("Ordre %s: kan ikke tagge '%s' (SHOPIFY_SHOP/SHOPIFY_ADMIN_TOKEN mangler)", order_id, tag)
+        log.warning("Ordre %s: kan ikke tagge '%s' (Shopify-tilgang mangler på Render)", order_id, tag)
         return False
     q = ("mutation tagsAdd($id: ID!, $tags: [String!]!) "
          "{ tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }")
     try:
         r = requests.post(
             f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/graphql.json",
-            headers={"X-Shopify-Access-Token": SHOPIFY_ADMIN_TOKEN, "Content-Type": "application/json"},
+            headers={"X-Shopify-Access-Token": _shopify_token(), "Content-Type": "application/json"},
             json={"query": q, "variables": {"id": f"gid://shopify/Order/{order_id}", "tags": [tag]}},
             timeout=15)
         feil = (r.json().get("data") or {}).get("tagsAdd", {}).get("userErrors") if r.ok else r.text
@@ -227,15 +258,21 @@ def tag_ordre(order_id, tag: str = MANGLER_TAG) -> bool:
         return False
 
 
-def varsle(tekst: str):
-    """Slack-varsel. Logger alltid, også når Slack ikke er satt opp."""
-    log.error("VARSEL: %s", tekst)
+def varsle(order_id, tag: str, tekst: str) -> bool:
+    """Varsler ved å tagge ordren i Shopify (Shopify Flow sender e-post på taggen),
+    logger alltid, og poster til Slack hvis satt opp. Returnerer om taggingen lyktes."""
+    log.error("VARSEL [%s] %s", tag, tekst)
+    tagget = tag_ordre(order_id, tag)
+    if not tagget:
+        log.error("VARSEL IKKE LEVERT: ordre %s fikk ikke taggen '%s' - ingen e-post sendes. "
+                  "Sjekk SHOPIFY_SHOP/SHOPIFY_CLIENT_ID/SHOPIFY_CLIENT_SECRET på Render.", order_id, tag)
     if not SLACK_URL:
-        return
+        return tagget
     try:
         requests.post(SLACK_URL, json={"text": tekst}, timeout=10)
     except Exception as e:
         log.error("Slack-varsel feilet: %s", e)
+    return tagget
 
 
 # --------------------------------------------------------------------------
@@ -414,7 +451,8 @@ def process_order(order: dict):
         resultat = _behandle(order)
     except Exception as e:
         log.exception("Ordre %s: uventet feil under behandling", order_id)
-        varsle(f":rotating_light: Koteplakat-ordre {_ordrenavn(order)}: uventet feil ({e}). "
+        varsle(order_id, UVENTET_FEIL_TAG,
+               f"Koteplakat-ordre {_ordrenavn(order)}: uventet feil ({e}). "
                "Ingenting sendt til Gelato. Sjekk Render-loggen.")
     finally:
         if resultat == "frigi":
@@ -432,10 +470,9 @@ def _behandle(order: dict) -> str:
         # Hold HELE ordren tilbake: ikke send halve ordrer, ikke gjett.
         for p in problemer:
             log.error("TRYKKFIL-MANGLER ordre %s: %s", order_id, p)
-        tagget = tag_ordre(order_id)
-        varsle(f":warning: Koteplakat-ordre {_ordrenavn(order)} er HOLDT TILBAKE, ingenting sendt til Gelato.\n"
-               + "\n".join(f"• {p}" for p in problemer)
-               + ("" if tagget else "\n(Ordren ble ikke tagget i Shopify.)"))
+        varsle(order_id, MANGLER_TAG,
+               f"Koteplakat-ordre {_ordrenavn(order)} er HOLDT TILBAKE, ingenting sendt til Gelato.\n"
+               + "\n".join(f"• {p}" for p in problemer))
         skriv_markor(order_id, "holdt", problemer=problemer)
         return "holdt"
 
@@ -462,7 +499,8 @@ def _behandle(order: dict) -> str:
                       data=json.dumps(payload), timeout=60)
     if r.status_code >= 300:
         log.error("Gelato-feil %s: %s", r.status_code, r.text)
-        varsle(f":rotating_light: Gelato avviste koteplakat-ordre {_ordrenavn(order)} "
+        varsle(order_id, GELATO_FEIL_TAG,
+               f"Gelato avviste koteplakat-ordre {_ordrenavn(order)} "
                f"(HTTP {r.status_code}). Ingenting trykkes. Sjekk Render-loggen.")
         return "frigi"
     gelato_id = r.json().get("id")
@@ -494,4 +532,4 @@ async def orders_paid(request: Request, bg: BackgroundTasks):
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     return {"status": "ok", "produkt_uid": GELATO_PRODUCT_UID_50X70, "dry_run": DRY_RUN,
-            "admin_api": _admin_tilgjengelig(), "slack": bool(SLACK_URL)}
+            "shopify_tilgang": _admin_tilgjengelig(), "slack": bool(SLACK_URL)}

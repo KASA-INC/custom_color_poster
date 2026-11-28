@@ -47,6 +47,10 @@ class Svar:
     def json(self):
         return self._d
 
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
 
 @pytest.fixture
 def miljo(monkeypatch):
@@ -223,3 +227,67 @@ def test_admin_api_gjenkjenner_template(miljo, monkeypatch):
                                     ("Morkt", "Morkt"), ("", None), ("Lysere", None), ("Mörkt", None)])
 def test_normaliser_kartstil(inn, ut):
     assert app.normaliser_kartstil(inn) == ut
+
+
+@pytest.fixture
+def shopify_cc(miljo, monkeypatch):
+    """Shopify via client credentials (Dev Dashboard-app). Registrerer token-henting og tagger."""
+    monkeypatch.setattr(app, "SHOPIFY_SHOP", "kasa.myshopify.com")
+    monkeypatch.setattr(app, "SHOPIFY_ADMIN_TOKEN", "")
+    monkeypatch.setattr(app, "SHOPIFY_CLIENT_ID", "cid")
+    monkeypatch.setattr(app, "SHOPIFY_CLIENT_SECRET", "hemmelig")
+    monkeypatch.setattr(app, "SLACK_URL", "")
+    app._token_cache.update(token="", utloper=0)
+    app._produkt_cache.clear()
+    hendelser = {"token": 0, "tagger": [], "headere": []}
+    gelato = miljo[1]
+
+    def post(url, **kw):
+        if url.endswith("/admin/oauth/access_token"):
+            hendelser["token"] += 1
+            assert kw["data"]["grant_type"] == "client_credentials"
+            return Svar(200, {"access_token": f"tok{hendelser['token']}", "expires_in": 86399})
+        if url.endswith("/graphql.json"):
+            hendelser["headere"].append(kw["headers"]["X-Shopify-Access-Token"])
+            hendelser["tagger"].append(kw["json"]["variables"]["tags"][0])
+            return Svar(200, {"data": {"tagsAdd": {"userErrors": []}}})
+        if "gelatoapis" in url:
+            gelato.append(json.loads(kw["data"]))
+            return Svar(500, {"err": "nei"})
+        pytest.fail("uventet POST " + url)
+
+    monkeypatch.setattr(app.requests, "post", post)
+    monkeypatch.setattr(app.requests, "get", lambda *a, **k: Svar(200, {"product": {"template_suffix": "koteplakater"}}))
+    return hendelser
+
+
+def test_holdt_ordre_tagges_med_token_fra_client_credentials(shopify_cc):
+    app.process_order(ordre(linje(1, "Trysil", {}), oid=1))
+    app.process_order(ordre(linje(1, "Trysil", {}), oid=2))
+    assert shopify_cc["tagger"] == ["trykkfil-mangler", "trykkfil-mangler"]
+    assert shopify_cc["token"] == 1, "token skal caches, ikke hentes per ordre"
+    assert set(shopify_cc["headere"]) == {"tok1"}
+
+
+def test_token_fornyes_naar_den_snart_utloper(shopify_cc):
+    app.process_order(ordre(linje(1, "Trysil", {}), oid=1))
+    app._token_cache["utloper"] = time.time() + 60   # under 10 min igjen
+    app.process_order(ordre(linje(1, "Trysil", {}), oid=2))
+    assert shopify_cc["token"] == 2 and shopify_cc["headere"][-1] == "tok2"
+
+
+def test_gelato_avvisning_tagges_gelato_feil(shopify_cc):
+    app.process_order(ordre(linje(1, "Lillesand", {"Kartstil": "Lyst", "Bakgrunnsfarge (hex)": "#3A3A3C"})))
+    assert shopify_cc["tagger"] == ["gelato-feil"]
+
+
+def test_krasj_tagges_koteplakat_feil(shopify_cc, monkeypatch):
+    monkeypatch.setattr(app, "build_gelato_items", lambda *a: 1 / 0)
+    app.process_order(ordre(linje(1, "Lillesand", {"Kartstil": "Lyst", "Bakgrunnsfarge (hex)": "#3A3A3C"})))
+    assert shopify_cc["tagger"] == ["koteplakat-feil"]
+
+
+def test_fast_token_brukes_uten_tokenhenting(shopify_cc, monkeypatch):
+    monkeypatch.setattr(app, "SHOPIFY_ADMIN_TOKEN", "fast")
+    app.process_order(ordre(linje(1, "Trysil", {})))
+    assert shopify_cc["token"] == 0 and shopify_cc["headere"] == ["fast"]
